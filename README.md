@@ -8,6 +8,9 @@ A gold-only market analysis workspace for XAU/USD. It combines multi-timeframe c
 - Twelve Data market feed adapter (API key required on backend).
 - EMA trend, RSI, ATR, swing levels, BOS candidates and BSL/SSL sweep heuristics.
 - BUY / SELL / WAIT bias with visible rule-based reasons.
+- Multi-timeframe confluence assessment across 1h, 30m, 15m and 5m.
+- Experimental fair-value-gap, displacement and order-block candidate detection.
+- Walk-forward baseline backtest endpoint with win rate, average R, max drawdown, MAE and session breakdown.
 - Entry/stop/target risk-reward calculator.
 - Clear provider errors rather than fabricated candles.
 
@@ -30,7 +33,7 @@ After Render gives you the service URL, open the deployed Pages site, click the 
 Alternatively, use the included `render.yaml` as a Blueprint, then set the secret API key and update the frontend origin as above. Do not commit API keys.
 
 ## Data and limitations
-Twelve Data plan limits, symbol availability and market hours affect freshness. XAU/USD spot support may require a paid provider plan. `GC=F` is a futures contract and is not identical to spot gold. News integration is currently an explicit unconfigured placeholder; no headlines are fabricated. BSL/SSL and BOS are heuristic candidates, not verified institutional order-flow data. The current engine is rule-based, not an LLM-powered analyst.
+Twelve Data plan limits, symbol availability and market hours affect freshness. XAU/USD spot support may require a paid provider plan. `GC=F` is a futures contract and is not identical to spot gold. News integration is currently an explicit unconfigured placeholder; no headlines are fabricated. BSL/SSL and BOS are heuristic candidates, not verified institutional order-flow data. The current engine is rule-based, not an LLM-powered analyst. The strategy endpoint produces a confluence score, not a probability. The backtest is a simple baseline using the existing heuristic, next-candle-open entries, 1.2x ATR stops and 2R targets; it excludes spread, slippage, commissions and swaps. It is not a validated ML model and does not establish profitability. FVG and order-block labels are candle-pattern candidates, not evidence of institutional orders.
 
 ## API
 - `GET /health`
