@@ -112,9 +112,9 @@ def news(): return {"status":"not_configured","items":[],"message":"Connect a li
 async def strategy():
     frames = {}
     for interval in ("1h", "30m", "15m", "5m"):
-        data = await provider(interval, 200)
+        data = await provider(interval, 150)
         frames[interval] = analyze(data["candles"])
-    assessment = build_strategy_assessment(frames, (await provider("1h", 200))["candles"])
+    assessment = build_strategy_assessment(frames, (await provider("1h", 150))["candles"])
     return {"symbol": settings.twelvedata_symbol, "assessment": assessment, "generated_at": int(time.time())}
 
 
