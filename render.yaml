@@ -1,0 +1,18 @@
+services:
+  - type: web
+    name: goldmind-ai-api
+    runtime: python
+    rootDir: backend
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn app.main:app --host 0.0.0.0 --port $PORT
+    envVars:
+      - key: TWELVEDATA_API_KEY
+        sync: false
+      - key: TWELVEDATA_SYMBOL
+        value: XAU/USD
+      - key: ALLOWED_ORIGINS
+        value: https://YOUR-FRONTEND-DOMAIN
+  - type: web
+    name: goldmind-ai-web
+    runtime: static
+    staticPublishPath: frontend
