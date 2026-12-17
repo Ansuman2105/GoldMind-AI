@@ -23,45 +23,93 @@ _cache: dict[str, tuple[float, Any]] = {}
 INTERVALS = {"5m": "5min", "15m": "15min", "30m": "30min", "1h": "1h", "4h": "4h", "1day": "1day"}
 
 async def provider(interval: str, outputsize: int = 200) -> dict:
+    """Fetch and normalise XAU/USD OHLC candles from Twelve Data.
+
+    Only successful, validated responses are cached. Provider errors are translated
+    into actionable API errors without exposing the API key.
+    """
     if not settings.twelvedata_api_key:
-        raise HTTPException(status_code=503, detail="Market data API key is not configured. Add TWELVEDATA_API_KEY to backend environment.")
+        raise HTTPException(
+            status_code=503,
+            detail="Market data API key is not configured. Add TWELVEDATA_API_KEY to the backend environment.",
+        )
+
     key = f"{interval}:{outputsize}"
     now = time.time()
-    if key in _cache and now - _cache[key][0] < settings.cache_seconds:
-        return _cache[key][1]
-    params = {"symbol": settings.twelvedata_symbol, "interval": INTERVALS[interval], "outputsize": outputsize, "apikey": settings.twelvedata_api_key, "timezone": "UTC", "format": "JSON"}
-    async with httpx.AsyncClient(timeout=15) as client:
-        response = await client.get("https://api.twelvedata.com/time_series", params=params)
-    if response.status_code != 200:
-        raise HTTPException(status_code=502, detail=f"Market data provider HTTP {response.status_code}")
-    data = response.json()
-    if "values" not in data:
-        message = data.get("message", "No candle data returned")
-        raise HTTPException(status_code=502, detail=f"Market data provider: {message}")
-    candles = []
-    for row in reversed(data["values"]):
+    cached = _cache.get(key)
+    if cached and now - cached[0] < max(5, settings.cache_seconds):
+        return cached[1]
+
+    params = {
+        "symbol": settings.twelvedata_symbol,
+        "interval": INTERVALS[interval],
+        "outputsize": outputsize,
+        "apikey": settings.twelvedata_api_key,
+        "timezone": "UTC",
+        "format": "JSON",
+    }
+    try:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(20.0, connect=8.0)) as client:
+            response = await client.get("https://api.twelvedata.com/time_series", params=params)
+            response.raise_for_status()
+            data = response.json()
+    except httpx.TimeoutException:
+        raise HTTPException(status_code=504, detail="Twelve Data timed out. Retry shortly; no fallback or synthetic prices are displayed.")
+    except httpx.HTTPStatusError as exc:
+        raise HTTPException(status_code=502, detail=f"Twelve Data returned HTTP {exc.response.status_code}. Check provider availability and API plan.")
+    except (httpx.RequestError, ValueError):
+        raise HTTPException(status_code=502, detail="Could not retrieve valid JSON from Twelve Data. Check provider availability.")
+
+    if not isinstance(data, dict) or "values" not in data:
+        code = data.get("code") if isinstance(data, dict) else None
+        message = data.get("message", "No candle data returned") if isinstance(data, dict) else "Unexpected provider response"
+        code_text = f" ({code})" if code else ""
+        raise HTTPException(status_code=502, detail=f"Twelve Data error{code_text}: {message}")
+
+    candles_by_time: dict[int, dict] = {}
+    for row in data.get("values", []):
         try:
-            stamp = datetime.fromisoformat(row["datetime"].replace("Z", "+00:00"))
+            raw_stamp = str(row["datetime"]).replace("Z", "+00:00")
+            stamp = datetime.fromisoformat(raw_stamp)
             stamp = stamp.replace(tzinfo=timezone.utc) if stamp.tzinfo is None else stamp.astimezone(timezone.utc)
             candle = {
                 "time": int(stamp.timestamp()),
-                "open": float(row["open"]), "high": float(row["high"]),
-                "low": float(row["low"]), "close": float(row["close"]),
-                "volume": float(row.get("volume") or 0)
+                "open": float(row["open"]),
+                "high": float(row["high"]),
+                "low": float(row["low"]),
+                "close": float(row["close"]),
+                "volume": float(row.get("volume") or 0),
             }
-            if candle["high"] < max(candle["open"], candle["close"], candle["low"]):
+            prices = (candle["open"], candle["high"], candle["low"], candle["close"])
+            if not all(__import__("math").isfinite(value) and value > 0 for value in prices):
                 continue
-            if candle["low"] > min(candle["open"], candle["close"], candle["high"]):
+            if candle["high"] < max(prices) or candle["low"] > min(prices):
                 continue
-            candles.append(candle)
-        except (ValueError, KeyError, TypeError):
+            if candle["volume"] < 0:
+                candle["volume"] = 0
+            candles_by_time[candle["time"]] = candle
+        except (ValueError, KeyError, TypeError, OverflowError):
             continue
-    candles.sort(key=lambda item: item["time"])
-    unique = {item["time"]: item for item in candles}
-    candles = [unique[stamp] for stamp in sorted(unique)]
+
+    candles = [candles_by_time[t] for t in sorted(candles_by_time)]
     if len(candles) < 2:
-        raise HTTPException(status_code=502, detail=f"Twelve Data returned insufficient valid candles for {settings.twelvedata_symbol} ({interval}). Check symbol permissions and plan.")
-    result = {"symbol": settings.twelvedata_symbol, "interval": interval, "candles": candles, "source": "Twelve Data", "retrieved_at": int(now), "count": len(candles), "last_candle_time": candles[-1]["time"]}
+        raise HTTPException(
+            status_code=502,
+            detail=f"Twelve Data returned fewer than two valid XAU/USD candles for {interval}. Verify symbol access, API credits and historical-data entitlement.",
+        )
+
+    result = {
+        "symbol": settings.twelvedata_symbol,
+        "interval": interval,
+        "candles": candles,
+        "source": "Twelve Data",
+        "retrieved_at": int(now),
+        "count": len(candles),
+        "last_candle_time": candles[-1]["time"],
+        "last_price": candles[-1]["close"],
+        "price_type": "last_completed_or_current_provider_candle_close",
+        "timezone": "UTC",
+    }
     _cache[key] = (now, result)
     return result
 
@@ -114,7 +162,9 @@ def health():
         "data_provider": "Twelve Data",
         "configured": bool(settings.twelvedata_api_key),
         "symbol": settings.twelvedata_symbol,
-        "supported_intervals": list(INTERVALS.keys())
+        "supported_intervals": list(INTERVALS.keys()),
+        "market_data_connected": False,
+        "market_data_note": "Use /api/candles to verify the upstream provider connection. Health checks only the API process and configuration."
     }
 
 @app.get("/api/candles")
