@@ -11,7 +11,7 @@ services:
       - key: TWELVEDATA_SYMBOL
         value: XAU/USD
       - key: ALLOWED_ORIGINS
-        value: https://YOUR-FRONTEND-DOMAIN
+        value: https://ansuman2105.github.io
   - type: web
     name: goldmind-ai-web
     runtime: static
