@@ -39,6 +39,8 @@ Twelve Data plan limits, symbol availability and market hours affect freshness. 
 - `GET /health`
 - `GET /api/candles?interval=1h&outputsize=200`
 - `GET /api/analysis`
+- `GET /api/strategy` — multi-timeframe confluence and price-action candidates.
+- `GET /api/backtest?interval=1h&outputsize=500` — walk-forward baseline evaluation.
 - `GET /api/news`
 
 ## Disclaimer
