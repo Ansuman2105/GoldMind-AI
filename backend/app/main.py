@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import time
+from datetime import datetime, timezone
 from typing import Any
 import httpx
 from fastapi import FastAPI, HTTPException, Query
@@ -40,10 +41,27 @@ async def provider(interval: str, outputsize: int = 200) -> dict:
     candles = []
     for row in reversed(data["values"]):
         try:
-            candles.append({"time": int(__import__("datetime").datetime.fromisoformat(row["datetime"].replace("Z", "+00:00")).replace(tzinfo=__import__("datetime").timezone.utc).timestamp()), "open": float(row["open"]), "high": float(row["high"]), "low": float(row["low"]), "close": float(row["close"]), "volume": float(row.get("volume") or 0)})
-        except (ValueError, KeyError):
+            stamp = datetime.fromisoformat(row["datetime"].replace("Z", "+00:00"))
+            stamp = stamp.replace(tzinfo=timezone.utc) if stamp.tzinfo is None else stamp.astimezone(timezone.utc)
+            candle = {
+                "time": int(stamp.timestamp()),
+                "open": float(row["open"]), "high": float(row["high"]),
+                "low": float(row["low"]), "close": float(row["close"]),
+                "volume": float(row.get("volume") or 0)
+            }
+            if candle["high"] < max(candle["open"], candle["close"], candle["low"]):
+                continue
+            if candle["low"] > min(candle["open"], candle["close"], candle["high"]):
+                continue
+            candles.append(candle)
+        except (ValueError, KeyError, TypeError):
             continue
-    result = {"symbol": settings.twelvedata_symbol, "interval": interval, "candles": candles, "source": "Twelve Data", "retrieved_at": int(now), "count": len(candles)}
+    candles.sort(key=lambda item: item["time"])
+    unique = {item["time"]: item for item in candles}
+    candles = [unique[stamp] for stamp in sorted(unique)]
+    if len(candles) < 2:
+        raise HTTPException(status_code=502, detail=f"Twelve Data returned insufficient valid candles for {settings.twelvedata_symbol} ({interval}). Check symbol permissions and plan.")
+    result = {"symbol": settings.twelvedata_symbol, "interval": interval, "candles": candles, "source": "Twelve Data", "retrieved_at": int(now), "count": len(candles), "last_candle_time": candles[-1]["time"]}
     _cache[key] = (now, result)
     return result
 
@@ -89,7 +107,15 @@ def analyze(candles: list[dict]) -> dict:
     return {"bias":bias,"confidence":min(85,35+abs(score)*12),"reasons":reasons,"indicators":{"ema20":round(e20,2),"ema50":round(e50,2),"rsi14":round(rv,1) if rv is not None else None,"atr14":round(atr,2) if atr is not None else None},"levels":{"recent_high":round(recent_high,2),"recent_low":round(recent_low,2),"previous_swing_high":round(prev_high,2),"previous_swing_low":round(prev_low,2)},"signals":{"bsl_sweep_candidate":bsl,"ssl_sweep_candidate":ssl,"bos_up_candidate":bos_up,"bos_down_candidate":bos_down},"note":"Rule-based educational heuristic; not an AI prediction or trade instruction."}
 
 @app.get("/health")
-def health(): return {"status":"ok","service":"GoldMind AI API","data_provider":"Twelve Data","configured":bool(settings.twelvedata_api_key)}
+def health():
+    return {
+        "status": "ok",
+        "service": "GoldMind AI API",
+        "data_provider": "Twelve Data",
+        "configured": bool(settings.twelvedata_api_key),
+        "symbol": settings.twelvedata_symbol,
+        "supported_intervals": list(INTERVALS.keys())
+    }
 
 @app.get("/api/candles")
 async def candles(interval: str = Query("1h"), outputsize: int = Query(200, ge=50, le=500)):
