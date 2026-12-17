@@ -6,6 +6,7 @@ import httpx
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic_settings import BaseSettings, SettingsConfigDict
+from .strategies import build_strategy_assessment
 
 class Settings(BaseSettings):
     twelvedata_api_key: str = ""
@@ -105,3 +106,77 @@ async def analysis():
 
 @app.get("/api/news")
 def news(): return {"status":"not_configured","items":[],"message":"Connect a licensed economic-calendar provider to enable event headlines. No news is being inferred or fabricated."}
+
+
+@app.get("/api/strategy")
+async def strategy():
+    frames = {}
+    for interval in ("1h", "30m", "15m", "5m"):
+        data = await provider(interval, 200)
+        frames[interval] = analyze(data["candles"])
+    assessment = build_strategy_assessment(frames, (await provider("1h", 200))["candles"])
+    return {"symbol": settings.twelvedata_symbol, "assessment": assessment, "generated_at": int(time.time())}
+
+
+@app.get("/api/backtest")
+async def backtest(interval: str = Query("1h"), outputsize: int = Query(500, ge=150, le=500)):
+    """Walk-forward baseline test of the existing BUY/SELL heuristic; not an ML training result."""
+    if interval not in INTERVALS:
+        raise HTTPException(status_code=400, detail=f"Unsupported interval. Choose: {', '.join(INTERVALS)}")
+    data = await provider(interval, outputsize)
+    candles = data["candles"]
+    trades = []
+    warmup = 60
+    horizon = 12
+    for i in range(warmup, len(candles) - horizon - 1):
+        setup = analyze(candles[:i])
+        side = setup["bias"]
+        if side not in ("BUY", "SELL"):
+            continue
+        atr = (setup.get("indicators") or {}).get("atr14")
+        if not atr or atr <= 0:
+            continue
+        entry_bar = candles[i]
+        entry = entry_bar["open"]
+        risk = max(atr * 1.2, entry * 0.0005)
+        stop = entry - risk if side == "BUY" else entry + risk
+        target = entry + 2 * risk if side == "BUY" else entry - 2 * risk
+        exit_price, outcome, mae = candles[min(i + horizon, len(candles)-1)]["close"], "TIME_EXIT", 0.0
+        for bar in candles[i:min(i + horizon, len(candles))]:
+            adverse = max(0.0, entry - bar["low"]) if side == "BUY" else max(0.0, bar["high"] - entry)
+            mae = max(mae, adverse)
+            stop_hit = bar["low"] <= stop if side == "BUY" else bar["high"] >= stop
+            target_hit = bar["high"] >= target if side == "BUY" else bar["low"] <= target
+            # Conservative same-bar assumption: if both levels touched, count the stop first.
+            if stop_hit:
+                exit_price, outcome = stop, "LOSS"
+                break
+            if target_hit:
+                exit_price, outcome = target, "WIN"
+                break
+        pnl = (exit_price - entry) if side == "BUY" else (entry - exit_price)
+        session_hour = __import__("datetime").datetime.fromtimestamp(entry_bar["time"], __import__("datetime").timezone.utc).hour
+        session = "ASIA" if session_hour < 7 else "LONDON" if session_hour < 13 else "NEW_YORK" if session_hour < 21 else "OTHER"
+        trades.append({"side": side, "entry_time": entry_bar["time"], "session": session, "outcome": outcome, "r_multiple": round(pnl / risk, 3), "mae_r": round(mae / risk, 3)})
+    if not trades:
+        return {"symbol": settings.twelvedata_symbol, "interval": interval, "sample_size": 0, "message": "No qualifying signals in this sample.", "limitations": ["Historical data availability depends on provider plan."]}
+    wins = [t for t in trades if t["r_multiple"] > 0]
+    avg_r = sum(t["r_multiple"] for t in trades) / len(trades)
+    equity, peak, max_dd = 0.0, 0.0, 0.0
+    for trade in trades:
+        equity += trade["r_multiple"]
+        peak = max(peak, equity)
+        max_dd = max(max_dd, peak - equity)
+    by_session = {}
+    for session in ("ASIA", "LONDON", "NEW_YORK", "OTHER"):
+        group = [t for t in trades if t["session"] == session]
+        if group:
+            by_session[session] = {"trades": len(group), "win_rate_pct": round(100 * sum(t["r_multiple"] > 0 for t in group) / len(group), 1), "average_r": round(sum(t["r_multiple"] for t in group) / len(group), 3)}
+    return {
+        "symbol": settings.twelvedata_symbol, "interval": interval, "sample_size": len(trades),
+        "win_rate_pct": round(100 * len(wins) / len(trades), 1), "average_r": round(avg_r, 3),
+        "max_drawdown_r": round(max_dd, 3), "average_mae_r": round(sum(t["mae_r"] for t in trades) / len(trades), 3),
+        "sessions": by_session, "trades": trades,
+        "methodology": {"entry": "Next candle open after a BUY/SELL bias", "stop": "1.2 x ATR(14)", "target": "2R", "max_holding_bars": horizon, "same_bar_stop_target": "Stop counted first", "signal": "Existing rule-based analyze() output"},
+        "limitations": ["Research baseline only; not an ML model or a profitability claim.", "Spread, slippage, commission, swaps and execution latency are excluded.", "Signals are evaluated walk-forward, but parameters are not optimized.", "OHLC cannot reveal the exact intrabar path; conservative stop-first handling is used when both levels are touched.", "A provider's available history limits the sample size."]
+    }
